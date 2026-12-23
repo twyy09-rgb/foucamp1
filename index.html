@@ -560,6 +560,11 @@ main{width:100%;max-width:1460px;margin:auto}
   animation:ruleCascade .52s cubic-bezier(.16,.88,.24,1) forwards;
   animation-delay:calc(var(--i,0) * 65ms);
   transition:border-color .28s,background .28s,transform .28s,box-shadow .28s;
+  contain:layout style;
+}
+.rule.rule-synced-pulse{
+  border-color:rgba(255,236,186,.78);
+  transition:border-color .35s ease;
 }
 .rule:hover{
   border-color:rgba(248,222,168,.72);
@@ -1520,6 +1525,7 @@ try {
 const bcChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('found_game_hub_live_v3') : null;
 let isApplyingRemote = false, sbSocket = null, sbHeartbeat = null, sbJoinedTopic = null, pollTimer = null, lastLocalSaveTs = 0, pendingFlushCallbacks = [];
 let lastAppliedSignature = '';
+let pendingRemotePayload = null, pendingRemoteLabel = '云端', remoteApplyTimer = null, remoteRafId = null;
 
 function serializeSampleForSync() {
   const copy = {};
@@ -1544,11 +1550,61 @@ function broadcastRealtimePayload(payload) {
   if (bcChannel) { try { bcChannel.postMessage({ type: 'sync', sender: CLIENT_ID, payload, ts: Date.now() }); } catch (e) {} }
 }
 
-function applyIncomingData(incoming, sourceLabel = '云端') {
-  if (!incoming || typeof incoming !== 'object') return;
-  if (Date.now() - lastLocalSaveTs < 2000) return;
+function patchActiveDetailSilently(g) {
+  const host = document.getElementById('ruleGrid');
+  if (!host || !g) return false;
+  const rows = ensureGameRows(g);
+  const existingCards = Array.from(host.querySelectorAll('.rule:not(.add-rule-card)'));
+  // 行数变化时才退回重建
+  if (existingCards.length !== rows.length) return false;
+  const titleEl = document.getElementById('detailTitle');
+  if (titleEl && titleEl.textContent !== g.name) titleEl.textContent = g.name;
 
-  // 核心修复：对比数据指纹，内容没有真正变化时直接跳过，绝不重复刷新 DOM
+  rows.forEach((row, idx) => {
+    const card = existingCards[idx];
+    if (!card) return;
+    const nextTitle = row.label || '📜 游戏规则';
+    const nextText = row.value ? row.value : (isGuestReadOnly ? '（暂未填写内容）' : '（点击右上角「✏️ 填写 / 修改规则」直接输入规则内容，或点「📷 上传照片」插入图解）');
+    const bEl = card.querySelector('.rule-header-bar b');
+    const pEl = card.querySelector(':scope > p');
+    let changed = false;
+    if (bEl && bEl.textContent !== nextTitle) { bEl.textContent = nextTitle; changed = true; }
+    if (pEl && pEl.textContent !== nextText) { pEl.textContent = nextText; changed = true; }
+
+    // 照片仅在数组内容真的变化时才更新节点，避免闪烁重载
+    const gallery = card.querySelector('.rule-photos');
+    if (gallery) {
+      const photos = Array.isArray(row.photos) ? row.photos : [];
+      const curImgs = Array.from(gallery.querySelectorAll('img')).map(im => im.getAttribute('src') || '');
+      const samePhotos = curImgs.length === photos.length && curImgs.every((s, i) => s === photos[i]);
+      if (!samePhotos) {
+        changed = true;
+        gallery.innerHTML = '';
+        photos.forEach((src, pIdx) => {
+          const item = document.createElement('div'); item.className = 'rule-photo-item';
+          const img = document.createElement('img'); img.src = src; img.alt = row.label + ' 配图 ' + (pIdx + 1); img.onclick = () => openLightbox(src);
+          const del = document.createElement('button'); del.type = 'button'; del.className = 'photo-del-btn'; del.title = '删除这张照片'; del.textContent = '✕';
+          del.onclick = ev => { ev.stopPropagation(); if (confirm('确定删除这张照片吗？')) { row.photos.splice(pIdx, 1); syncGameFieldsFromRows(g); save(); } };
+          item.append(img, del); gallery.appendChild(item);
+        });
+      }
+    }
+
+    if (changed) {
+      card.classList.add('rule-synced-pulse');
+      setTimeout(() => card.classList.remove('rule-synced-pulse'), 420);
+    }
+  });
+  return true;
+}
+
+function flushRemotePayload() {
+  const incoming = pendingRemotePayload;
+  const sourceLabel = pendingRemoteLabel;
+  pendingRemotePayload = null;
+  if (!incoming || typeof incoming !== 'object') return;
+  if (Date.now() - lastLocalSaveTs < 1500) return;
+
   const incomingSig = JSON.stringify(incoming);
   if (incomingSig === lastAppliedSignature || incomingSig === JSON.stringify(serializeSampleForSync())) {
     setStatusText('🟢 已同步（' + sourceLabel + '）');
@@ -1569,19 +1625,51 @@ function applyIncomingData(incoming, sourceLabel = '云端') {
       }
     });
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sample));
+
     if (document.getElementById('catalog').style.display === 'block') {
       const c = sample[currentKey];
-      if (c) { document.getElementById('catTitle').textContent = c.title; document.getElementById('catDesc').textContent = c.desc; }
-      renderGames();
+      if (c) {
+        const ct = document.getElementById('catTitle');
+        const cd = document.getElementById('catDesc');
+        if (ct && ct.textContent !== c.title) ct.textContent = c.title;
+        if (cd && cd.textContent !== c.desc) cd.textContent = c.desc;
+      }
+      // 列表页可见时才更新列表
+      if (document.getElementById('gameGrid').style.display !== 'none') renderGames();
+
       const ae = document.activeElement;
       const isEditingNow = (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && (ae.closest('#detail') || ae.closest('#adminForm')));
       if (!isEditingNow && activeGameObj && document.getElementById('detail').style.display === 'block') {
         const match = (sample[currentKey]?.games || []).find(x => x.name === activeGameObj.name) || sample[currentKey]?.games?.[0];
-        if (match) showGame(match);
+        if (match) {
+          activeGameObj = match;
+          const patched = patchActiveDetailSilently(match);
+          if (!patched) {
+            const sy = window.scrollY;
+            showGame(match, true);
+            window.scrollTo(0, sy);
+          }
+        }
       }
     }
     setStatusText('🟢 已同步（' + sourceLabel + '）');
   } finally { setTimeout(() => { isApplyingRemote = false; }, 100); }
+}
+
+function applyIncomingData(incoming, sourceLabel = '云端') {
+  if (!incoming || typeof incoming !== 'object') return;
+  if (Date.now() - lastLocalSaveTs < 1500) return;
+  pendingRemotePayload = incoming;
+  pendingRemoteLabel = sourceLabel;
+  if (remoteApplyTimer) clearTimeout(remoteApplyTimer);
+  remoteApplyTimer = setTimeout(() => {
+    remoteApplyTimer = null;
+    if (remoteRafId) cancelAnimationFrame(remoteRafId);
+    remoteRafId = requestAnimationFrame(() => {
+      remoteRafId = null;
+      flushRemotePayload();
+    });
+  }, 120);
 }
 
 function setStatusText(txt) {
@@ -1690,7 +1778,6 @@ function connectRealtimeListeners() {
       };
       sbSocket.onclose = () => { setStatusText('🟡 连接断开，重连中...'); setTimeout(() => { if (syncCfg.mode === 'supabase') connectRealtimeListeners(); }, 3000); };
     } catch (e) {}
-    // 已移除 6 秒定时轮询：Supabase 模式下完全依赖 WebSocket 实时推送，页面不再自动刷新
   } else if (syncCfg.mode === 'custom_rest' && syncCfg.customUrl) {
     pollTimer = setInterval(() => pullFromCloud(true).catch(() => {}), 6000);
   }
@@ -1762,7 +1849,7 @@ function syncGameFieldsFromRows(g) {
   g.extraRows = rows.filter(r => !r.isBase).map(r => ({ id: r.id, label: r.label, value: r.value, photos: Array.isArray(r.photos) ? [...r.photos] : [] }));
 }
 
-function showGame(g) {
+function showGame(g, skipScroll = false) {
   pendingFlushCallbacks = [];
   if (g && sample[currentKey] && Array.isArray(sample[currentKey].games)) {
     const live = sample[currentKey].games.find(x => x === g) || sample[currentKey].games.find(x => x && x.name === g.name);
@@ -1774,7 +1861,7 @@ function showGame(g) {
 
   rows.forEach((row, rowIdx) => {
     if (!Array.isArray(row.photos)) row.photos = [];
-    const d = document.createElement('div'); d.className = 'rule'; d.style.position = 'relative'; d.style.setProperty('--i', rowIdx);
+    const d = document.createElement('div'); d.className = 'rule'; d.style.position = 'relative'; d.style.setProperty('--i', skipScroll ? 0 : rowIdx);
     const topBar = document.createElement('div'); topBar.className = 'rule-header-bar';
     const strong = document.createElement('b'); strong.textContent = row.label;
     const actions = document.createElement('div'); actions.className = 'rule-actions'; actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
@@ -1861,7 +1948,8 @@ function showGame(g) {
   addRowCard.append(addTitle, newRowLabel, newRowText, addRowBtn); host.appendChild(addRowCard);
 
   currentRevealStep = 0; updatePresentationSteps();
-  const detailEl = document.getElementById('detail'); detailEl.style.display = 'block'; detailEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const detailEl = document.getElementById('detail'); detailEl.style.display = 'block';
+  if (!skipScroll) detailEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 document.getElementById('backHome').onclick = () => { if (typeof window.flushPendingEdits === 'function') window.flushPendingEdits(); if (isPresentMode) setPresentMode(false); document.getElementById('catalog').style.display = 'none'; document.getElementById('home').style.display = 'block'; document.getElementById('welcome').style.display = 'block'; window.scrollTo({ top: 0, behavior: 'smooth' }); wakeCarousel(); };
